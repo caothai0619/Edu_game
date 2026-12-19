@@ -1,0 +1,8 @@
+{
+  "name": "Remix Khu Phố Nhỏ Khéo Tay",
+  "description": "Ứng dụng học tập Toán lớp 4 (GDPT 2018) giúp học sinh khám phá phân số qua các gian hàng thực hành cuối tuần và hệ thống chẩn đoán Tầng 1.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
