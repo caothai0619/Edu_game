@@ -33,9 +33,11 @@ import {
   type StudentRecord,
 } from '../lib/islandLogic';
 import {
+  applyDiagnosticRoutingToStudent,
   createStudentInClass,
   createTeacherClass,
   deleteStudentById,
+  fetchClassDiagnosticTests,
   fetchClassGame1ChatLogs,
   fetchClassGame1Progress,
   fetchStudentsByClassId,
@@ -44,6 +46,13 @@ import {
   updateStudentStartLevel,
   updateStudentUnlockedOverride,
 } from '../lib/supabaseService';
+import {
+  COMPETENCY_META,
+  extractRecommendedUnlocksFromReport,
+  extractStartLevelsFromReport,
+  type DiagnosticAiReport,
+  type DiagnosticTestRecord,
+} from '../lib/diagnosticReport';
 import {
   buildClassReportCsv,
   buildCsvFilename,
@@ -69,6 +78,9 @@ export function TeacherDashboard({ teacher, onLogout }: TeacherDashboardProps) {
   const [students, setStudents] = useState<StudentRecord[]>([]);
   const [classProgressRows, setClassProgressRows] = useState<GameProgressRow[]>([]);
   const [classChatRows, setClassChatRows] = useState<AiChatLogRow[]>([]);
+  const [classDiagnosticsByStudent, setClassDiagnosticsByStudent] = useState<
+    Record<string, DiagnosticTestRecord>
+  >({});
   const [loadingClasses, setLoadingClasses] = useState(true);
   const [loadingStudents, setLoadingStudents] = useState(false);
   const [statusError, setStatusError] = useState<string | null>(null);
@@ -163,15 +175,18 @@ export function TeacherDashboard({ teacher, onLogout }: TeacherDashboardProps) {
       if (studentIds.length === 0) {
         setClassProgressRows([]);
         setClassChatRows([]);
+        setClassDiagnosticsByStudent({});
         return;
       }
 
-      const [progressRows, chatRows] = await Promise.all([
+      const [progressRows, chatRows, diagnosticMap] = await Promise.all([
         fetchClassGame1Progress(studentIds),
         fetchClassGame1ChatLogs(studentIds),
+        fetchClassDiagnosticTests(studentIds),
       ]);
       setClassProgressRows(progressRows);
       setClassChatRows(chatRows);
+      setClassDiagnosticsByStudent(diagnosticMap);
     } catch (err) {
       setStatusError(
         formatSupabaseError(err, 'Chưa thể tải dữ liệu học sinh và báo cáo thực nghiệm.')
@@ -192,6 +207,7 @@ export function TeacherDashboard({ teacher, onLogout }: TeacherDashboardProps) {
       setStudents([]);
       setClassProgressRows([]);
       setClassChatRows([]);
+      setClassDiagnosticsByStudent({});
     }
   }, [selectedClassId, loadSelectedClassData]);
 
@@ -441,6 +457,38 @@ export function TeacherDashboard({ teacher, onLogout }: TeacherDashboardProps) {
       setSavingOverrideKey(null);
     }
   };
+
+  const handleDiagnosticUpdated = useCallback((updated: DiagnosticTestRecord) => {
+    setClassDiagnosticsByStudent((prev) => ({
+      ...prev,
+      [updated.student_id]: updated,
+    }));
+  }, []);
+
+  const handleApplyDiagnosticRouting = useCallback(
+    async (student: StudentRecord, report: DiagnosticAiReport): Promise<boolean> => {
+      setStatusError(null);
+      try {
+        const updated = await applyDiagnosticRoutingToStudent({
+          studentId: student.id,
+          currentStartLevel: student.assigned_start_level,
+          recommendedStartLevels: extractStartLevelsFromReport(report),
+          recommendedUnlocks: extractRecommendedUnlocksFromReport(report),
+        });
+        setStudents((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+        showSuccessToast(
+          `Đã áp dụng gợi ý lộ trình & mở khóa AI cho "${student.full_name}".`
+        );
+        return true;
+      } catch (err) {
+        setStatusError(
+          formatSupabaseError(err, 'Chưa thể áp dụng lộ trình gợi ý từ AI cho học sinh.')
+        );
+        return false;
+      }
+    },
+    [showSuccessToast]
+  );
 
   const handleConfirmDeleteStudent = async () => {
     if (!deleteTargetStudent) return;
@@ -978,6 +1026,29 @@ export function TeacherDashboard({ teacher, onLogout }: TeacherDashboardProps) {
                                 )}
                               </button>
                             </div>
+                            {(() => {
+                              const diag = classDiagnosticsByStudent[stu.id];
+                              if (!diag) return null;
+                              if (diag.competency_level) {
+                                const meta = COMPETENCY_META[diag.competency_level];
+                                return (
+                                  <div className="mt-1">
+                                    <span
+                                      className={`inline-block text-[10px] font-extrabold px-1.5 py-0.5 rounded border ${meta.badgeClass}`}
+                                    >
+                                      {meta.shortLabel}
+                                    </span>
+                                  </div>
+                                );
+                              }
+                              return (
+                                <div className="mt-1">
+                                  <span className="inline-block text-[10px] font-bold px-1.5 py-0.5 rounded border bg-slate-50 border-slate-200 text-slate-600">
+                                    Đã test (chờ AI)
+                                  </span>
+                                </div>
+                              );
+                            })()}
                           </td>
 
                           {/* Assigned Start Level Dropdown */}
@@ -1108,15 +1179,18 @@ export function TeacherDashboard({ teacher, onLogout }: TeacherDashboardProps) {
         </section>
       </main>
 
-      {/* 2-Tab Student Detail Modal */}
+      {/* 3-Tab Student Detail Modal */}
       {selectedClass && detailStudent && classAnalytics.byStudentId[detailStudent.id] && (
         <StudentDetailModal
           classRecord={selectedClass}
           student={detailStudent}
           analytics={classAnalytics.byStudentId[detailStudent.id]}
+          diagnosticRecord={classDiagnosticsByStudent[detailStudent.id] ?? null}
           savingOverrideKey={savingOverrideKey}
           onToggleStudentGame={handleToggleStudentGameOverride}
           onResetOverrideToClassDefault={handleResetStudentOverride}
+          onDiagnosticUpdated={handleDiagnosticUpdated}
+          onApplyDiagnosticRouting={handleApplyDiagnosticRouting}
           onClose={() => setDetailStudentId(null)}
         />
       )}

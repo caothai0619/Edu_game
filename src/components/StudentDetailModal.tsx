@@ -4,10 +4,12 @@ import {
   Bot,
   CheckCircle2,
   Clock,
+  Compass,
   Loader2,
   Lock,
   MessageSquare,
   RotateCcw,
+  Sparkles,
   Star,
   Unlock,
   User,
@@ -29,19 +31,40 @@ import {
   type AiChatFilterOption,
   type StudentAnalytics,
 } from '../lib/teacherAnalytics';
+import {
+  TELEMETRY_STATUS_META,
+  TELEMETRY_STATUS_ORDER,
+} from '../lib/diagnosticEngine';
+import {
+  COMPETENCY_META,
+  getStartLevelVietnameseLabel,
+  type DiagnosticAiReport,
+  type DiagnosticTestRecord,
+} from '../lib/diagnosticReport';
+import {
+  requestAiDiagnosticReport,
+  updateDiagnosticTestAiReport,
+} from '../lib/supabaseService';
 import type { TutorCategory } from '../game/aiTutor';
+import { AsLearningCards } from './AsLearningCards';
 
 export interface StudentDetailModalProps {
   classRecord: ClassRecord;
   student: StudentRecord;
   analytics: StudentAnalytics;
+  diagnosticRecord: DiagnosticTestRecord | null;
   savingOverrideKey: string | null;
   onToggleStudentGame: (student: StudentRecord, gameId: GameId) => Promise<boolean>;
   onResetOverrideToClassDefault: (student: StudentRecord) => Promise<boolean>;
+  onDiagnosticUpdated: (record: DiagnosticTestRecord) => void;
+  onApplyDiagnosticRouting: (
+    student: StudentRecord,
+    report: DiagnosticAiReport
+  ) => Promise<boolean>;
   onClose: () => void;
 }
 
-type ModalTab = 'progress' | 'chat';
+type ModalTab = 'progress' | 'chat' | 'diagnostic';
 
 function formatLogTimestamp(raw: string): string {
   if (!raw) return '';
@@ -98,14 +121,66 @@ export function StudentDetailModal({
   classRecord,
   student,
   analytics,
+  diagnosticRecord,
   savingOverrideKey,
   onToggleStudentGame,
   onResetOverrideToClassDefault,
+  onDiagnosticUpdated,
+  onApplyDiagnosticRouting,
   onClose,
 }: StudentDetailModalProps) {
   const [activeTab, setActiveTab] = useState<ModalTab>('progress');
   const [chatFilter, setChatFilter] = useState<AiChatFilterOption>('ALL');
   const [overrideNotice, setOverrideNotice] = useState<string | null>(null);
+  const [generatingAi, setGeneratingAi] = useState(false);
+  const [applyingRouting, setApplyingRouting] = useState(false);
+  const [diagNotice, setDiagNotice] = useState<{ type: 'ok' | 'error'; text: string } | null>(null);
+
+  const handleRunAiReport = async () => {
+    if (!diagnosticRecord) return;
+    setGeneratingAi(true);
+    setDiagNotice(null);
+    try {
+      const report = await requestAiDiagnosticReport({
+        studentName: student.full_name,
+        topic: diagnosticRecord.topic,
+        telemetryLabeled: diagnosticRecord.telemetry_labeled,
+        verificationResults: diagnosticRecord.verification_results,
+        statusSummary: diagnosticRecord.status_summary,
+      });
+      const updated = await updateDiagnosticTestAiReport({
+        diagnosticId: diagnosticRecord.id,
+        competencyLevel: report.competency_level,
+        aiReport: report,
+      });
+      onDiagnosticUpdated(updated);
+      setDiagNotice({ type: 'ok', text: 'Đã phân tích và lưu báo cáo AI Tầng 2 thành công.' });
+    } catch (err) {
+      setDiagNotice({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Chưa thể chạy phân tích AI Tầng 2 lúc này.',
+      });
+    } finally {
+      setGeneratingAi(false);
+    }
+  };
+
+  const handleApplyRouting = async () => {
+    if (!diagnosticRecord?.ai_report) return;
+    setApplyingRouting(true);
+    setDiagNotice(null);
+    try {
+      const ok = await onApplyDiagnosticRouting(student, diagnosticRecord.ai_report);
+      if (ok) {
+        setDiagNotice({
+          type: 'ok',
+          text: 'Đã áp dụng gợi ý lộ trình và quyền mở khóa trò chơi cho học sinh.',
+        });
+      }
+    } finally {
+      setApplyingRouting(false);
+    }
+  };
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -228,6 +303,25 @@ export function StudentDetailModal({
                 {analytics.ai.alertCount} cảnh báo
               </span>
             )}
+          </button>
+
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'diagnostic'}
+            onClick={() => setActiveTab('diagnostic')}
+            data-testid="student-modal-tab-diagnostic"
+            className={`px-4 py-2.5 text-sm font-display font-extrabold border-b-2 transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 cursor-pointer ${
+              activeTab === 'diagnostic'
+                ? 'border-[#3B2314] text-[#3B2314]'
+                : 'border-transparent text-[#8B5A2B] hover:text-[#3B2314]'
+            }`}
+          >
+            <Sparkles className="w-4 h-4 shrink-0" />
+            <span>
+              Chẩn đoán đầu vào (AI)
+              {diagnosticRecord?.competency_level ? ` · Mức ${diagnosticRecord.competency_level}` : ''}
+            </span>
           </button>
         </div>
         </div>
@@ -431,7 +525,7 @@ export function StudentDetailModal({
                 </div>
               </div>
             </div>
-          ) : (
+          ) : activeTab === 'chat' ? (
             /* TAB 2: AI CHAT LOGS */
             <div className="space-y-4">
               {/* 5 Quick Filter Buttons */}
@@ -542,6 +636,285 @@ export function StudentDetailModal({
                     );
                   })}
                 </div>
+              )}
+            </div>
+          ) : (
+            /* TAB 3: ENTRY DIAGNOSTIC TEST (LAYER 1 TELEMETRY + LAYER 2 AI REPORT) */
+            <div className="space-y-5" data-testid="student-diagnostic-tab-panel">
+              {!diagnosticRecord ? (
+                <div className="py-12 text-center rounded-xl border border-dashed border-[#DFCCB4] bg-[#FBF7F0]/60 px-4">
+                  <Compass className="w-8 h-8 mx-auto text-[#B08A64] mb-2" />
+                  <p className="text-sm font-bold text-[#6B4423]">
+                    Học sinh này chưa hoàn thành bài Thử thách Khởi hành Đảo Tỉ Lệ.
+                  </p>
+                  <p className="text-xs font-semibold text-[#8B5A2B] mt-1">
+                    Khi học sinh đăng nhập và làm xong 12 câu, báo cáo AI Tầng 2 và thẻ AS Learning sẽ xuất hiện ngay tại đây.
+                  </p>
+                </div>
+              ) : (
+                <>
+                  {/* Action Bar */}
+                  <div className="flex flex-wrap items-center justify-between gap-2.5">
+                    <div>
+                      <h3 className="font-display font-extrabold text-base text-[#3B2314]">
+                        {diagnosticRecord.topic || 'Chẩn đoán phân số đầu vào'}
+                      </h3>
+                      <p className="text-xs font-semibold text-[#7C4D27]">
+                        12 câu hỏi chính · {diagnosticRecord.verification_results.length} câu xác thực nhanh
+                        {diagnosticRecord.ai_report?.model_used
+                          ? ` · Mô hình: ${diagnosticRecord.ai_report.model_used}`
+                          : ''}
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={generatingAi}
+                        onClick={() => void handleRunAiReport()}
+                        data-testid="teacher-generate-ai-report-btn"
+                        className="h-9 px-3 rounded-xl bg-amber-400 hover:bg-amber-300 disabled:opacity-60 text-[#3B2314] border border-[#8D5524] font-display font-extrabold text-xs inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                      >
+                        {generatingAi ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <RotateCcw className="w-3.5 h-3.5" />
+                        )}
+                        <span>
+                          {diagnosticRecord.ai_report
+                            ? 'Phân tích lại AI'
+                            : 'Chạy phân tích AI Tầng 2'}
+                        </span>
+                      </button>
+
+                      {diagnosticRecord.ai_report && (
+                        <button
+                          type="button"
+                          disabled={applyingRouting}
+                          onClick={() => void handleApplyRouting()}
+                          data-testid="teacher-apply-ai-routing-btn"
+                          className="h-9 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white font-display font-extrabold text-xs inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                        >
+                          {applyingRouting ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                          )}
+                          <span>Áp dụng gợi ý lộ trình &amp; mở khóa</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {diagNotice && (
+                    <div
+                      role={diagNotice.type === 'error' ? 'alert' : 'status'}
+                      className={`rounded-xl border px-3.5 py-2.5 text-xs font-bold ${
+                        diagNotice.type === 'error'
+                          ? 'bg-rose-50 border-rose-300 text-rose-800'
+                          : 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                      }`}
+                    >
+                      {diagNotice.text}
+                    </div>
+                  )}
+
+                  {/* 5-Status Summary */}
+                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                    {TELEMETRY_STATUS_ORDER.map((statusKey) => {
+                      const meta = TELEMETRY_STATUS_META[statusKey];
+                      const count = diagnosticRecord.status_summary[statusKey] ?? 0;
+                      return (
+                        <div
+                          key={statusKey}
+                          className={`rounded-xl border p-2.5 ${meta.colorClass}`}
+                        >
+                          <div className="font-display font-extrabold text-xl tabular-nums leading-none">
+                            {count}
+                          </div>
+                          <div className="font-display font-bold text-[11px] mt-1 leading-snug">
+                            {meta.label}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* Layer-2 AI Pedagogical Report */}
+                  {diagnosticRecord.ai_report ? (
+                    <div className="space-y-4">
+                      <div
+                        className={`rounded-2xl border p-4 ${
+                          COMPETENCY_META[diagnosticRecord.ai_report.competency_level].cardClass
+                        }`}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="font-display font-extrabold text-base">
+                            Mức {diagnosticRecord.ai_report.competency_level} ·{' '}
+                            {diagnosticRecord.ai_report.competency_title}
+                          </div>
+                          <span className="text-xs font-bold px-2.5 py-1 rounded-lg bg-white/80 border border-current/20">
+                            Trò 1 gợi ý:{' '}
+                            {getStartLevelVietnameseLabel(
+                              diagnosticRecord.ai_report.recommended_game1_start_level
+                            )}
+                          </span>
+                        </div>
+                        <p className="mt-2 text-sm font-semibold leading-relaxed">
+                          {diagnosticRecord.ai_report.teacher_summary}
+                        </p>
+                      </div>
+
+                      <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                        <div className="rounded-xl border border-emerald-200 bg-emerald-50/60 p-3.5">
+                          <h4 className="font-display font-extrabold text-xs text-emerald-900 mb-2">
+                            Điểm mạnh
+                          </h4>
+                          <ul className="space-y-1 text-xs font-semibold text-emerald-900/90 list-disc pl-4">
+                            {diagnosticRecord.ai_report.strengths.map((s, idx) => (
+                              <li key={idx}>{s}</li>
+                            ))}
+                          </ul>
+                        </div>
+                        <div className="rounded-xl border border-rose-200 bg-rose-50/60 p-3.5">
+                          <h4 className="font-display font-extrabold text-xs text-rose-900 mb-2">
+                            Lỗ hổng / Nhầm lẫn cần lưu ý
+                          </h4>
+                          <ul className="space-y-1 text-xs font-semibold text-rose-900/90 list-disc pl-4">
+                            {diagnosticRecord.ai_report.gaps.length > 0 ? (
+                              diagnosticRecord.ai_report.gaps.map((g, idx) => (
+                                <li key={idx}>{g}</li>
+                              ))
+                            ) : (
+                              <li>Chưa ghi nhận lỗ hổng lớn.</li>
+                            )}
+                          </ul>
+                        </div>
+                        <div className="rounded-xl border border-sky-200 bg-sky-50/60 p-3.5">
+                          <h4 className="font-display font-extrabold text-xs text-sky-900 mb-2">
+                            Gợi ý kèm cặp trên lớp
+                          </h4>
+                          <ul className="space-y-1 text-xs font-semibold text-sky-900/90 list-disc pl-4">
+                            {diagnosticRecord.ai_report.teacher_recommendations.map((r, idx) => (
+                              <li key={idx}>{r}</li>
+                            ))}
+                          </ul>
+                        </div>
+                      </div>
+
+                      {/* Station Recommendations */}
+                      <div>
+                        <h4 className="font-display font-extrabold text-sm text-[#3B2314] mb-2">
+                          Lộ trình gợi ý 4 trạm Đảo Tỉ Lệ
+                        </h4>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+                          {diagnosticRecord.ai_report.station_recommendations.map((st) => {
+                            const gameMeta = ISLAND_GAMES.find((g) => g.id === st.game_id);
+                            return (
+                              <div
+                                key={st.game_id}
+                                className="rounded-xl border border-[#E5D5C0] bg-white p-3 text-xs flex flex-col gap-1"
+                              >
+                                <div className="flex items-center justify-between gap-1 font-display font-extrabold text-[#3B2314]">
+                                  <span>{gameMeta?.title ?? st.game_id}</span>
+                                  {st.unlock_recommended ? (
+                                    <Unlock className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                                  ) : (
+                                    <Lock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                                  )}
+                                </div>
+                                <div className="font-bold text-amber-800">
+                                  Ca {st.recommended_start_level} ·{' '}
+                                  {st.unlock_recommended ? 'Nên mở' : 'Luyện thêm trước'}
+                                </div>
+                                <p className="text-[11px] text-[#6B4423] leading-snug">
+                                  {st.reason}
+                                </p>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      {/* AS Learning Cards Preview */}
+                      <div>
+                        <h4 className="font-display font-extrabold text-sm text-[#3B2314] mb-2">
+                          Thẻ bí kíp AS Learning đã gửi học sinh
+                        </h4>
+                        <AsLearningCards
+                          cards={diagnosticRecord.ai_report.as_learning_cards}
+                          interactive={false}
+                          compact
+                        />
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="rounded-xl border border-amber-300 bg-amber-50 p-4 text-xs font-bold text-amber-900">
+                      Bài test Tầng 1 đã lưu nhưng chưa có báo cáo phân tích AI Tầng 2. Thầy/cô bấm nút &ldquo;Chạy phân tích AI Tầng 2&rdquo; ở trên để tạo báo cáo ngay nhé.
+                    </div>
+                  )}
+
+                  {/* Layer-1 Detailed 12-Question Telemetry Table (Teacher Only — shows timing) */}
+                  <div className="pt-2 border-t border-[#E5D5C0]">
+                    <h4 className="font-display font-extrabold text-sm text-[#3B2314] mb-2">
+                      Chi tiết telemetry 12 câu hỏi (chỉ giáo viên xem)
+                    </h4>
+                    <div className="overflow-x-auto rounded-xl border border-[#E5D5C0] bg-white">
+                      <table className="w-full text-left border-collapse text-xs min-w-[680px]">
+                        <thead>
+                          <tr className="bg-[#FBF7F0] border-b border-[#E5D5C0] text-[#6B4423] font-bold">
+                            <th className="py-2 px-3 whitespace-nowrap">Câu</th>
+                            <th className="py-2 px-3">Kiến thức</th>
+                            <th className="py-2 px-2 text-center whitespace-nowrap">Đáp án</th>
+                            <th className="py-2 px-2 text-right whitespace-nowrap">Thời gian</th>
+                            <th className="py-2 px-3 whitespace-nowrap">Nhãn cuối</th>
+                            <th className="py-2 px-3">Lỗi ghi nhận</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[#F1E6D6]">
+                          {diagnosticRecord.telemetry_labeled.map((item) => {
+                            const statusMeta = TELEMETRY_STATUS_META[item.final_status];
+                            return (
+                              <tr key={item.question_id} className="hover:bg-[#FFFBF2]">
+                                <td className="py-2 px-3 font-mono font-bold whitespace-nowrap">
+                                  {item.question_id}
+                                  <span className="ml-1 text-[10px] text-[#8B5A2B]">
+                                    (M{item.cognitive_level})
+                                  </span>
+                                </td>
+                                <td className="py-2 px-3 font-semibold text-[#3B2314]">
+                                  {item.knowledge_unit}
+                                </td>
+                                <td className="py-2 px-2 text-center font-mono font-bold whitespace-nowrap">
+                                  <span className={item.is_correct ? 'text-emerald-700' : 'text-rose-700'}>
+                                    {item.selected_option}/{item.correct_option}
+                                  </span>
+                                </td>
+                                <td className="py-2 px-2 text-right font-mono tabular-nums whitespace-nowrap text-[#5C3A21]">
+                                  {item.student_time_sec}s
+                                </td>
+                                <td className="py-2 px-3 whitespace-nowrap">
+                                  <span
+                                    className={`inline-block px-2 py-0.5 rounded border text-[11px] font-bold ${statusMeta.colorClass}`}
+                                  >
+                                    {statusMeta.label}
+                                  </span>
+                                  {item.verified && (
+                                    <span className="ml-1 text-[10px] font-bold text-sky-700">
+                                      (Đã xác thực)
+                                    </span>
+                                  )}
+                                </td>
+                                <td className="py-2 px-3 text-[11px] text-[#6B4423]">
+                                  {item.detected_error ?? '—'}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                </>
               )}
             </div>
           )}

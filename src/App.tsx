@@ -8,6 +8,7 @@ import {
 } from './lib/islandLogic';
 import { clearLegacySharedGameStorage } from './game/game1SyncLogic';
 import {
+  hasCompletedActiveDiagnosticTest,
   refreshStudentSession,
   signOutTeacher,
 } from './lib/supabaseService';
@@ -15,8 +16,15 @@ import { LoginPortal } from './components/LoginPortal';
 import { IslandMapView } from './components/IslandMapView';
 import { TeacherDashboard } from './components/TeacherDashboard';
 import { Game1Kitchen } from './components/Game1Kitchen';
+import { EntryDiagnosticTest } from './components/EntryDiagnosticTest';
 
-type AppRoute = 'login' | 'island_map' | 'game1' | 'teacher_dashboard';
+type AppRoute =
+  | 'login'
+  | 'diagnostic_check'
+  | 'diagnostic_test'
+  | 'island_map'
+  | 'game1'
+  | 'teacher_dashboard';
 
 function shouldAutostartGame1(): boolean {
   if (typeof window === 'undefined') return false;
@@ -30,7 +38,7 @@ export default function App() {
   const [teacherUser, setTeacherUser] = useState<{ id: string; email: string } | null>(null);
   const [route, setRoute] = useState<AppRoute>(() => {
     if (shouldAutostartGame1()) return 'game1';
-    return loadStudentSession() ? 'island_map' : 'login';
+    return loadStudentSession() ? 'diagnostic_check' : 'login';
   });
 
   // Clear legacy shared game/chat storage & restore Supabase Teacher Auth session on mount
@@ -82,11 +90,31 @@ export default function App() {
     };
   }, [route, studentSession?.studentId, studentSession?.classId]);
 
+  // Check whether logged-in student already completed an active diagnostic test
+  useEffect(() => {
+    if (route !== 'diagnostic_check' || !studentSession) return;
+    let active = true;
+
+    hasCompletedActiveDiagnosticTest(studentSession.studentId)
+      .then((done) => {
+        if (!active) return;
+        setRoute(done ? 'island_map' : 'diagnostic_test');
+      })
+      .catch(() => {
+        if (!active) return;
+        setRoute('diagnostic_test');
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [route, studentSession?.studentId]);
+
   const handleStudentLoginSuccess = useCallback((session: StudentSession) => {
     clearLegacySharedGameStorage();
     saveStudentSession(session);
     setStudentSession(session);
-    setRoute('island_map');
+    setRoute('diagnostic_check');
   }, []);
 
   const handleTeacherLoginSuccess = useCallback((teacher: { id: string; email: string }) => {
@@ -146,6 +174,39 @@ export default function App() {
       <TeacherDashboard
         teacher={teacherUser}
         onLogout={handleTeacherLogout}
+      />
+    );
+  }
+
+  if (route === 'diagnostic_check' && studentSession) {
+    return (
+      <div className="min-h-screen w-full flex flex-col items-center justify-center bg-[#FBF7F0] text-[#3B2314] px-4 text-center">
+        <div className="w-10 h-10 rounded-full border-4 border-amber-200 border-t-amber-600 animate-spin mb-3" />
+        <p className="font-display font-extrabold text-lg">Đang kiểm tra hành trình Đảo Tỉ Lệ...</p>
+      </div>
+    );
+  }
+
+  if (route === 'diagnostic_test' && studentSession) {
+    return (
+      <EntryDiagnosticTest
+        key={studentSession.studentId}
+        student={studentSession}
+        onComplete={(updatedStartLevel) => {
+          if (updatedStartLevel) {
+            setStudentSession((prev) => {
+              if (!prev) return prev;
+              const synced: StudentSession = {
+                ...prev,
+                assignedStartLevel: updatedStartLevel,
+              };
+              saveStudentSession(synced);
+              return synced;
+            });
+          }
+          setRoute('island_map');
+        }}
+        onLogout={handleStudentLogout}
       />
     );
   }

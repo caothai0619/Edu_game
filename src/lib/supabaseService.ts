@@ -23,6 +23,12 @@ import {
   type GameProgressRow,
 } from '../game/game1SyncLogic';
 import type { AiChatLogEntry, TutorCategory } from '../game/aiTutor';
+import type { DiagnosticTestInsertPayload } from './diagnosticEngine';
+import type {
+  CompetencyLevel,
+  DiagnosticAiReport,
+  DiagnosticTestRecord,
+} from './diagnosticReport';
 
 const CLASSES_COLUMNS =
   'id, teacher_id, class_code, class_name, unlocked_games, created_at';
@@ -506,4 +512,226 @@ export async function deleteStudentById(studentId: string): Promise<void> {
   const { error } = await supabase.from('students').delete().eq('id', studentId);
   if (error) throw error;
 }
+
+// ============================================================================
+// ENTRY DIAGNOSTIC TEST (`diagnostic_tests` TABLE)
+// ============================================================================
+
+export async function hasCompletedActiveDiagnosticTest(
+  studentId: string
+): Promise<boolean> {
+  if (!studentId) return true;
+
+  const { data, error } = await supabase
+    .from('diagnostic_tests')
+    .select('id')
+    .eq('student_id', studentId)
+    .eq('is_active', true)
+    .eq('completed', true)
+    .limit(1);
+
+  if (error) {
+    console.error('hasCompletedActiveDiagnosticTest error:', error.message);
+    return false;
+  }
+
+  return Array.isArray(data) && data.length > 0;
+}
+
+export async function insertDiagnosticTestResult(
+  payload: DiagnosticTestInsertPayload
+): Promise<{ id: string }> {
+  const { data, error } = await supabase
+    .from('diagnostic_tests')
+    .insert({
+      student_id: payload.student_id,
+      topic: payload.topic,
+      raw_responses: payload.raw_responses,
+      telemetry_labeled: payload.telemetry_labeled,
+      verification_results: payload.verification_results,
+      status_summary: payload.status_summary,
+      completed: true,
+      is_active: true,
+    })
+    .select('id')
+    .single();
+
+  if (error) throw error;
+  return { id: String((data as { id?: unknown } | null)?.id ?? '') };
+}
+
+const DIAGNOSTIC_TESTS_COLUMNS =
+  'id, student_id, topic, raw_responses, telemetry_labeled, verification_results, status_summary, competency_level, ai_report, completed, is_active, created_at, updated_at';
+
+function mapDiagnosticTestRow(row: Record<string, unknown>): DiagnosticTestRecord {
+  const rawLevel = Number(row.competency_level);
+  const competencyLevel: CompetencyLevel | null =
+    rawLevel === 1 || rawLevel === 2 || rawLevel === 3 ? rawLevel : null;
+
+  return {
+    id: String(row.id ?? ''),
+    student_id: String(row.student_id ?? ''),
+    topic: String(row.topic ?? ''),
+    raw_responses: Array.isArray(row.raw_responses) ? row.raw_responses : [],
+    telemetry_labeled: Array.isArray(row.telemetry_labeled)
+      ? (row.telemetry_labeled as DiagnosticTestRecord['telemetry_labeled'])
+      : [],
+    verification_results: Array.isArray(row.verification_results)
+      ? (row.verification_results as DiagnosticTestRecord['verification_results'])
+      : [],
+    status_summary: (row.status_summary ?? {
+      MASTERED: 0,
+      SLOW_MASTERY: 0,
+      SUSPECTED_GUESS: 0,
+      COGNITIVE_STRUGGLE: 0,
+      CARELESS_RUSH: 0,
+    }) as DiagnosticTestRecord['status_summary'],
+    competency_level: competencyLevel,
+    ai_report:
+      row.ai_report && typeof row.ai_report === 'object'
+        ? (row.ai_report as DiagnosticAiReport)
+        : null,
+    completed: Boolean(row.completed),
+    is_active: Boolean(row.is_active),
+    created_at: row.created_at ? String(row.created_at) : undefined,
+    updated_at: row.updated_at ? String(row.updated_at) : undefined,
+  };
+}
+
+export async function updateDiagnosticTestAiReport(params: {
+  diagnosticId: string;
+  competencyLevel: CompetencyLevel;
+  aiReport: DiagnosticAiReport;
+}): Promise<DiagnosticTestRecord> {
+  const { data, error } = await supabase
+    .from('diagnostic_tests')
+    .update({
+      competency_level: params.competencyLevel,
+      ai_report: params.aiReport,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', params.diagnosticId)
+    .select(DIAGNOSTIC_TESTS_COLUMNS)
+    .single();
+
+  if (error) throw error;
+  return mapDiagnosticTestRow(data as Record<string, unknown>);
+}
+
+export async function fetchLatestStudentDiagnosticTest(
+  studentId: string
+): Promise<DiagnosticTestRecord | null> {
+  if (!studentId) return null;
+
+  const { data, error } = await supabase
+    .from('diagnostic_tests')
+    .select(DIAGNOSTIC_TESTS_COLUMNS)
+    .eq('student_id', studentId)
+    .eq('is_active', true)
+    .eq('completed', true)
+    .order('created_at', { ascending: false })
+    .limit(1);
+
+  if (error) {
+    console.error('fetchLatestStudentDiagnosticTest error:', error.message);
+    return null;
+  }
+
+  const row = data?.[0];
+  return row ? mapDiagnosticTestRow(row as Record<string, unknown>) : null;
+}
+
+export async function fetchClassDiagnosticTests(
+  studentIds: string[]
+): Promise<Record<string, DiagnosticTestRecord>> {
+  const result: Record<string, DiagnosticTestRecord> = {};
+  if (studentIds.length === 0) return result;
+
+  const { data, error } = await supabase
+    .from('diagnostic_tests')
+    .select(DIAGNOSTIC_TESTS_COLUMNS)
+    .in('student_id', studentIds)
+    .eq('is_active', true)
+    .eq('completed', true)
+    .order('created_at', { ascending: false });
+
+  if (error) {
+    console.error('fetchClassDiagnosticTests error:', error.message);
+    return result;
+  }
+
+  for (const raw of data ?? []) {
+    const mapped = mapDiagnosticTestRow(raw as Record<string, unknown>);
+    if (!result[mapped.student_id]) {
+      result[mapped.student_id] = mapped;
+    }
+  }
+  return result;
+}
+
+export async function applyDiagnosticRoutingToStudent(params: {
+  studentId: string;
+  currentStartLevel: AssignedStartLevelMap | null | undefined;
+  recommendedStartLevels: Record<GameId, 1 | 2 | 3>;
+  recommendedUnlocks?: Record<GameId, boolean>;
+}): Promise<StudentRecord> {
+  const current = normalizeAssignedStartLevel(params.currentStartLevel);
+  const nextStartLevel: AssignedStartLevelMap = {
+    game1: params.recommendedStartLevels.game1 ?? current.game1,
+    game2: params.recommendedStartLevels.game2 ?? current.game2,
+    game3: params.recommendedStartLevels.game3 ?? current.game3,
+    game4: params.recommendedStartLevels.game4 ?? current.game4,
+  };
+
+  const updateBody: Record<string, unknown> = {
+    assigned_start_level: nextStartLevel,
+  };
+  if (params.recommendedUnlocks) {
+    updateBody.unlocked_games_override = {
+      game1: true,
+      game2: Boolean(params.recommendedUnlocks.game2),
+      game3: Boolean(params.recommendedUnlocks.game3),
+      game4: Boolean(params.recommendedUnlocks.game4),
+    };
+  }
+
+  const { data, error } = await supabase
+    .from('students')
+    .update(updateBody)
+    .eq('id', params.studentId)
+    .select(STUDENTS_COLUMNS)
+    .single();
+
+  if (error) throw error;
+  return mapStudentRow(data as Record<string, unknown>);
+}
+
+export async function requestAiDiagnosticReport(params: {
+  studentName: string;
+  topic: string;
+  telemetryLabeled: DiagnosticTestRecord['telemetry_labeled'];
+  verificationResults: DiagnosticTestRecord['verification_results'];
+  statusSummary: DiagnosticTestRecord['status_summary'];
+}): Promise<DiagnosticAiReport> {
+  const res = await fetch('/api/diagnostic-report', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+
+  const data = (await res.json().catch(() => ({}))) as {
+    report?: DiagnosticAiReport;
+    message?: string;
+    error?: string;
+  };
+
+  if (!res.ok || !data.report) {
+    throw new Error(
+      data.message || 'Chưa thể tạo báo cáo phân tích AI Tầng 2 lúc này. Vui lòng thử lại nhé!'
+    );
+  }
+
+  return data.report;
+}
+
 

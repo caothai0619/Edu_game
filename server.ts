@@ -9,10 +9,23 @@ import {
   TUTOR_SYSTEM_INSTRUCTION,
   type TutorHistoryMessage,
 } from './src/game/aiTutor';
+import { DIAGNOSTIC_TOPIC } from './src/data/diagnosticQuestions';
+import type {
+  TelemetryLabeledItem,
+  TelemetryStatusSummary,
+  VerificationResultItem,
+} from './src/lib/diagnosticEngine';
+import {
+  buildDiagnosticReportPrompt,
+  DIAGNOSTIC_REPORT_JSON_SCHEMA,
+  DIAGNOSTIC_REPORT_SYSTEM_INSTRUCTION,
+  parseAndNormalizeAiReport,
+} from './src/lib/diagnosticReport';
 
 const PORT = Number(process.env.PORT) || 3000;
 const isProd = process.env.NODE_ENV === 'production';
 const GEMINI_MODELS = ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'] as const;
+const DIAGNOSTIC_MODELS = ['gemini-3.5-flash-lite', 'gemini-helium'] as const;
 
 function resolveGeminiApiKey(): string | null {
   const raw = (process.env.GEMINI_API_KEY || process.env.API_KEY || '').trim();
@@ -66,6 +79,49 @@ async function generateTutorText(ai: GoogleGenAI, promptText: string): Promise<s
         lastError = err;
         if (attempt === 0 && isRetryableStatus(err)) {
           await sleep(400);
+          continue;
+        }
+        break;
+      }
+    }
+  }
+
+  if (lastError) {
+    throw lastError;
+  }
+  return null;
+}
+
+async function generateDiagnosticReportJson(
+  ai: GoogleGenAI,
+  promptText: string
+): Promise<{ text: string; modelUsed: string } | null> {
+  let lastError: unknown = null;
+
+  for (const model of DIAGNOSTIC_MODELS) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const interaction = await ai.interactions.create({
+          model,
+          input: promptText,
+          system_instruction: DIAGNOSTIC_REPORT_SYSTEM_INSTRUCTION,
+          generation_config: {
+            thinking_level: 'low',
+          },
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: DIAGNOSTIC_REPORT_JSON_SCHEMA,
+          },
+          store: false,
+        });
+        const text = interaction.output_text?.trim();
+        if (text) return { text, modelUsed: model };
+        return null;
+      } catch (err) {
+        lastError = err;
+        if (attempt === 0 && isRetryableStatus(err)) {
+          await sleep(500);
           continue;
         }
         break;
@@ -158,6 +214,106 @@ async function startServer() {
         error: 'upstream_error',
         reply: BATTERY_FALLBACK_MESSAGE,
         category: 'GOI_Y',
+      });
+    }
+  });
+
+  // =========================================================================
+  // GEMINI LAYER-2 DIAGNOSTIC REPORT ROUTE
+  // =========================================================================
+
+  app.post('/api/diagnostic-report', async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const studentName =
+        typeof body.studentName === 'string' && body.studentName.trim()
+          ? body.studentName.trim().slice(0, 80)
+          : 'Học sinh';
+      const topic =
+        typeof body.topic === 'string' && body.topic.trim()
+          ? body.topic.trim().slice(0, 160)
+          : DIAGNOSTIC_TOPIC;
+      const telemetryLabeled = Array.isArray(body.telemetryLabeled)
+        ? (body.telemetryLabeled as TelemetryLabeledItem[])
+        : [];
+      const verificationResults = Array.isArray(body.verificationResults)
+        ? (body.verificationResults as VerificationResultItem[])
+        : [];
+      const statusSummary = (body.statusSummary ?? {
+        MASTERED: 0,
+        SLOW_MASTERY: 0,
+        SUSPECTED_GUESS: 0,
+        COGNITIVE_STRUGGLE: 0,
+        CARELESS_RUSH: 0,
+      }) as TelemetryStatusSummary;
+
+      if (telemetryLabeled.length === 0) {
+        res.status(400).json({
+          error: 'invalid_payload',
+          message: 'Thiếu dữ liệu chẩn đoán Tầng 1 để phân tích.',
+        });
+        return;
+      }
+
+      const apiKey = resolveGeminiApiKey();
+      if (!apiKey) {
+        res.status(503).json({
+          error: 'missing_api_key',
+          message: 'Chưa cấu hình GEMINI_API_KEY trên máy chủ để chạy phân tích AI Tầng 2.',
+        });
+        return;
+      }
+
+      const ai = new GoogleGenAI({
+        apiKey,
+        httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+      });
+
+      const promptText = buildDiagnosticReportPrompt({
+        studentName,
+        topic,
+        labeledItems: telemetryLabeled,
+        verificationResults,
+        statusSummary,
+      });
+
+      const generated = await generateDiagnosticReportJson(ai, promptText);
+      if (!generated) {
+        res.status(502).json({
+          error: 'empty_response',
+          message: 'Rô-bốt AI chưa trả về báo cáo phân tích. Vui lòng thử lại sau nhé!',
+        });
+        return;
+      }
+
+      const report = parseAndNormalizeAiReport({
+        rawJsonText: generated.text,
+        labeledItems: telemetryLabeled,
+        modelUsed: generated.modelUsed,
+      });
+
+      res.json({ report });
+    } catch (err) {
+      console.error('Gemini diagnostic report error:', err instanceof Error ? err.message : err);
+      const status =
+        err && typeof err === 'object' ? (err as { status?: number }).status : undefined;
+      if (status === 403 || status === 400) {
+        res.status(502).json({
+          error: 'api_key_error',
+          message: 'Chưa kết nối được dịch vụ phân tích AI. Thầy/cô kiểm tra khóa API trong Settings > Secrets nhé.',
+        });
+        return;
+      }
+      if (status === 429) {
+        res.status(502).json({
+          error: 'quota_exceeded',
+          message: 'Hệ thống phân tích AI đang bận, em hoặc thầy/cô bấm thử lại sau giây lát nhé!',
+        });
+        return;
+      }
+      res.status(502).json({
+        error: 'upstream_error',
+        message: 'Chưa tạo được báo cáo AI Tầng 2 lúc này. Vui lòng bấm thử lại sau nhé!',
       });
     }
   });
